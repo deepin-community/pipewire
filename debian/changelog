@@ -1,3 +1,9 @@
+pipewire (1.6.4-1deepin38) unstable; urgency=medium
+
+  * Harden toggle state machine for rnnoise-toggle and add tests.
+
+ -- Chengyi Zhao<zhaochengyi@uniontech.com>  Mon, 30 Nov 2026 17:34:41 +0800
+
 pipewire (1.6.4-1deepin37) unstable; urgency=medium
 
   * Update the pipewire-bin recommendation to use the renamed

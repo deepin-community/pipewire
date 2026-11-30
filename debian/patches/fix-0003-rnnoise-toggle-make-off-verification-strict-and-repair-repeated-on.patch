@@ -1,0 +1,56 @@
+From 4c02bae557c14ca278e318496b3be93b4b506f59 Mon Sep 17 00:00:00 2001
+From: Chengyi Zhao <zhaochengyi@uniontech.com>
+Date: Fri, 27 Nov 2026 14:21:49 +0800
+Subject: [PATCH 3/4] rnnoise-toggle: make off verification strict and repair
+ repeated on
+
+Verify the restored default source after every successful off transition,
+so a failed readback or wrong target no longer returns success.
+
+When on is already the current state, re-read the saved original source
+and re-pin/re-verify effect_input.rnnoise instead of treating the path
+as an unchecked no-op. If the saved state is missing or the pin cannot
+be repaired, fail with a clear recovery message.
+---
+ src/tools/rnnoise-toggle | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/tools/rnnoise-toggle b/src/tools/rnnoise-toggle
+index f805a49..85c2ee8 100755
+--- a/src/tools/rnnoise-toggle
++++ b/src/tools/rnnoise-toggle
+@@ -399,8 +399,19 @@ do_on() {
+     current="$(get_default_source)" || true
+     check_rnnoise_source
+     if [[ "$current" = "$RNNOISE_SOURCE" ]]; then
++        if ! original_source="$(read_original_source)" || [[ -z "$original_source" ]]; then
++            err "error: rnnoise is already ON but the saved source cannot be read"
++            err "       run 'rnnoise-toggle off <source>' first, then 'on' again"
++            audit_log "on" "failure" "already_on_missing_state"
++            exit 1
++        fi
++        if ! pin_input_source "$original_source"; then
++            err "error: rnnoise is already ON but target.object could not be recovered"
++            audit_log "on" "failure" "already_on_pin_recovery_failed"
++            exit 3
++        fi
+         info "rnnoise already ON (default source: $RNNOISE_SOURCE)"
+-        audit_log "on" "noop" "already_on"
++        audit_log "on" "noop" "already_on_pin_verified"
+         return 0
+     fi
+ 
+@@ -481,6 +492,10 @@ do_off() {
+         audit_log "off" "failure" "set_default_failed target=$target"
+         exit 3
+     fi
++    if ! verify_default_source "$target"; then
++        audit_log "off" "failure" "set_default_verify_failed target=$target"
++        exit 3
++    fi
+     # Drop the saved source: it has been restored, and a stale entry would
+     # make a later plain "off" resurrect an outdated device name.
+     rm -f "$STATE_FILE"
+-- 
+2.50.1
+

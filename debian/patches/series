@@ -255,3 +255,7 @@ fix-pulse-server-fd-leak-on-connect-error.patch
 fix-filter-graph-remove-pipe-filter.patch
 fix-pulse-add-missing-create-tag-check-update-stream-sample-rate.patch
 fix-client-node-avoid-overflows-in-buffer-size-checks.patch
+fix-0001-rnnoise-toggle-make-on-off-idempotent-and-consume-state.patch
+fix-0002-rnnoise-toggle-harden-execution-and-verify-transitions.patch
+fix-0003-rnnoise-toggle-make-off-verification-strict-and-repair-repeated-on.patch
+fix-0004-rnnoise-toggle-add-contract-tests.patch

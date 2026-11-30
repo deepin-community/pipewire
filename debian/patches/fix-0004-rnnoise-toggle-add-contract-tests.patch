@@ -1,0 +1,370 @@
+From 02118d90fe865153c5bea97c07d2b3d490d6ced4 Mon Sep 17 00:00:00 2001
+From: Chengyi Zhao <zhaochengyi@uniontech.com>
+Date: Fri, 27 Nov 2026 14:22:33 +0800
+Subject: [PATCH 4/4] rnnoise-toggle: add contract tests
+
+Add a mock-driven test suite and wire it into meson. The tests cover
+the normal on/off flow, idempotent on, missing runtime directories,
+missing rnnoise sources, pin and default-source verification failures,
+strict off readback failures, repeated-on pin recovery, and unpin
+failure behavior.
+
+This patch changes tests and build metadata only, not the installed
+helper.
+---
+ src/tools/meson.build                  |   5 +
+ src/tools/tests/test-rnnoise-toggle.sh | 328 +++++++++++++++++++++++++
+ 2 files changed, 333 insertions(+)
+ create mode 100644 src/tools/tests/test-rnnoise-toggle.sh
+
+diff --git a/src/tools/meson.build b/src/tools/meson.build
+index 6b2ea9c..c55afda 100644
+--- a/src/tools/meson.build
++++ b/src/tools/meson.build
+@@ -113,4 +113,9 @@ if get_option('rnnoise-tools').allowed()
+   install_data('rnnoise-toggle',
+     install_dir : pipewire_bindir,
+     install_mode : 'rwxr-xr-x')
++
++  test('rnnoise-toggle',
++    find_program('bash'),
++    args : [files('tests/test-rnnoise-toggle.sh'), files('rnnoise-toggle')],
++    suite : 'tools')
+ endif
+diff --git a/src/tools/tests/test-rnnoise-toggle.sh b/src/tools/tests/test-rnnoise-toggle.sh
+new file mode 100644
+index 0000000..83134f5
+--- /dev/null
++++ b/src/tools/tests/test-rnnoise-toggle.sh
+@@ -0,0 +1,328 @@
++#!/bin/bash
++set -euo pipefail
++
++readonly SCRIPT="${1:-$(dirname "$0")/../rnnoise-toggle}"
++readonly TEST_ROOT="$(mktemp -d)"
++readonly ORIGINAL_PATH="$PATH"
++
++cleanup() {
++    rm -rf "$TEST_ROOT"
++}
++trap cleanup EXIT
++
++export MOCK_DIR=""
++export MOCK_FAIL_PIN=0
++export MOCK_FAIL_UNPIN=0
++export MOCK_FAIL_DEFAULT=""
++export MOCK_WRONG_PIN=0
++export MOCK_WRONG_DEFAULT=0
++export MOCK_FAIL_READBACK=0
++export MOCK_HAS_RNNOISE=1
++
++pactl() {
++    case "${1:-}" in
++    list)
++        if [[ "$MOCK_HAS_RNNOISE" -eq 1 ]]; then
++            printf '1\teffect_output.rnnoise\tPipeWire\tfloat32le 1ch 48000Hz\tSUSPENDED\n'
++        fi
++        printf '2\talsa_input.mic\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED\n'
++        ;;
++    get-default-source)
++        [[ "$MOCK_FAIL_READBACK" -eq 0 ]] || return 1
++        cat "$MOCK_DIR/default"
++        ;;
++    set-default-source)
++        if [[ -n "$MOCK_FAIL_DEFAULT" && "$2" == "$MOCK_FAIL_DEFAULT" ]]; then
++            return 1
++        fi
++        if [[ "$MOCK_WRONG_DEFAULT" -eq 1 ]]; then
++            printf 'wrong.source\n' > "$MOCK_DIR/default"
++        else
++            printf '%s\n' "$2" > "$MOCK_DIR/default"
++        fi
++        ;;
++    *)
++        return 1
++        ;;
++    esac
++}
++
++pw-cli() {
++    if [[ "$MOCK_HAS_RNNOISE" -eq 1 ]]; then
++        printf 'id 41, type PipeWire:Interface:Node/3\n'
++        printf '\t\tnode.name = "effect_input.rnnoise"\n'
++    fi
++}
++
++pw-metadata() {
++    local id value type
++    [[ "${1:-}" == "-n" && "${2:-}" == "default" ]] || return 1
++    shift 2
++
++    if [[ "${1:-}" == "-d" ]]; then
++        [[ "$MOCK_FAIL_UNPIN" -eq 0 ]] || return 1
++        rm -f "$MOCK_DIR/metadata.$2"
++        return 0
++    fi
++
++    id="$1"
++    [[ "$2" == "target.object" ]] || return 1
++    if [[ $# -eq 2 ]]; then
++        printf 'Found "default" metadata 1\n'
++        if [[ -f "$MOCK_DIR/metadata.$id" ]]; then
++            IFS='|' read -r value type < "$MOCK_DIR/metadata.$id"
++            printf "update: id:%s key:'target.object' value:'%s' type:'%s'\n" \
++                "$id" "$value" "$type"
++        fi
++        return 0
++    fi
++
++    [[ "$MOCK_FAIL_PIN" -eq 0 ]] || return 1
++    value="$3"
++    type="${4:-}"
++    [[ "$MOCK_WRONG_PIN" -eq 0 ]] || value="wrong.source"
++    printf '%s|%s\n' "$value" "$type" > "$MOCK_DIR/metadata.$id"
++}
++
++logger() {
++    :
++}
++
++export -f pactl pw-cli pw-metadata logger
++
++failures=0
++
++fail() {
++    printf 'FAIL: %s\n' "$*" >&2
++    failures=$((failures + 1))
++}
++
++assert_eq() {
++    local expected="$1" actual="$2" message="$3"
++    [[ "$expected" == "$actual" ]] || fail "$message (expected '$expected', got '$actual')"
++}
++
++assert_exists() {
++    [[ -e "$1" ]] || fail "expected '$1' to exist"
++}
++
++assert_not_exists() {
++    [[ ! -e "$1" ]] || fail "expected '$1' not to exist"
++}
++
++setup_case() {
++    CASE_DIR="$(mktemp -d "$TEST_ROOT/case.XXXXXX")"
++    RUNTIME_DIR="$CASE_DIR/runtime"
++    MOCK_DIR="$CASE_DIR/mock"
++    mkdir -m 700 "$RUNTIME_DIR" "$MOCK_DIR"
++    printf 'alsa_input.mic\n' > "$MOCK_DIR/default"
++    export MOCK_DIR MOCK_FAIL_PIN=0 MOCK_FAIL_UNPIN=0 MOCK_FAIL_DEFAULT=""
++    export MOCK_WRONG_PIN=0 MOCK_WRONG_DEFAULT=0 MOCK_FAIL_READBACK=0
++    export MOCK_HAS_RNNOISE=1
++    export XDG_RUNTIME_DIR="$RUNTIME_DIR"
++    PATH="$ORIGINAL_PATH"
++    export PATH
++}
++
++run_toggle() {
++    set +e
++    /bin/bash "$SCRIPT" "$@" > "$CASE_DIR/stdout" 2> "$CASE_DIR/stderr"
++    TOGGLE_RC=$?
++    set -e
++}
++
++test_help_without_dependencies() {
++    setup_case
++    PATH="/nonexistent"
++    export PATH
++    run_toggle --help
++    PATH="$ORIGINAL_PATH"
++    export PATH
++    assert_eq 0 "$TOGGLE_RC" "help should not require runtime dependencies"
++    grep -Fq 'Usage: rnnoise-toggle' "$CASE_DIR/stdout" || fail "help output missing usage"
++}
++
++test_status_without_runtime_dir() {
++    setup_case
++    rm -rf "$RUNTIME_DIR"
++    run_toggle status
++    assert_eq 0 "$TOGGLE_RC" "status should not require runtime dir"
++    assert_eq off "$(< "$CASE_DIR/stdout")" "status output"
++}
++
++test_normal_on_off() {
++    setup_case
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "on should succeed"
++    assert_eq effect_output.rnnoise "$(< "$MOCK_DIR/default")" "default source after on"
++    assert_eq alsa_input.mic "$(cut -d'|' -f1 < "$MOCK_DIR/metadata.41")" "pin value"
++    assert_exists "$RUNTIME_DIR/rnnoise-toggle-original-source"
++
++    run_toggle status
++    assert_eq 0 "$TOGGLE_RC" "status should succeed"
++    assert_eq on "$(< "$CASE_DIR/stdout")" "status after on"
++
++    run_toggle -q off alsa_input.mic
++    assert_eq 0 "$TOGGLE_RC" "off should succeed"
++    assert_eq alsa_input.mic "$(< "$MOCK_DIR/default")" "default source after off"
++    assert_not_exists "$MOCK_DIR/metadata.41"
++    assert_not_exists "$RUNTIME_DIR/rnnoise-toggle-original-source"
++}
++
++test_repeated_on_with_source_present() {
++    setup_case
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "first on"
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "second on should remain idempotent"
++}
++
++test_status_fails_when_source_is_missing() {
++    setup_case
++    printf 'effect_output.rnnoise\n' > "$MOCK_DIR/default"
++    export MOCK_HAS_RNNOISE=0
++    run_toggle status
++    assert_eq 3 "$TOGGLE_RC" "status must fail when rnnoise source is missing"
++    assert_eq "" "$(< "$CASE_DIR/stdout")" "status must not print on for a missing source"
++}
++
++test_on_pin_failure_fails() {
++    setup_case
++    export MOCK_FAIL_PIN=1
++    run_toggle -q on
++    assert_eq 3 "$TOGGLE_RC" "pin failure must fail on"
++    assert_eq alsa_input.mic "$(< "$MOCK_DIR/default")" "default source must remain unchanged"
++    assert_not_exists "$RUNTIME_DIR/rnnoise-toggle-original-source"
++}
++
++test_on_pin_verification_failure_fails() {
++    setup_case
++    export MOCK_WRONG_PIN=1
++    run_toggle -q on
++    assert_eq 3 "$TOGGLE_RC" "pin verification failure must fail on"
++    assert_eq alsa_input.mic "$(< "$MOCK_DIR/default")" "default source must remain unchanged"
++    assert_not_exists "$RUNTIME_DIR/rnnoise-toggle-original-source"
++}
++
++test_on_default_verification_failure_fails() {
++    setup_case
++    export MOCK_WRONG_DEFAULT=1
++    run_toggle -q on
++    assert_eq 3 "$TOGGLE_RC" "default source verification failure must fail on"
++    assert_not_exists "$RUNTIME_DIR/rnnoise-toggle-original-source"
++}
++
++test_on_default_command_failure_fails() {
++    setup_case
++    export MOCK_FAIL_DEFAULT=effect_output.rnnoise
++    run_toggle -q on
++    assert_eq 3 "$TOGGLE_RC" "default source command failure must fail on"
++    assert_eq alsa_input.mic "$(< "$MOCK_DIR/default")" "default source must remain unchanged"
++    assert_not_exists "$RUNTIME_DIR/rnnoise-toggle-original-source"
++}
++
++test_repeated_on_repairs_missing_pin() {
++    setup_case
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "first on should succeed"
++    rm -f "$MOCK_DIR/metadata.41"
++
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "repeated on should repair a missing pin"
++    assert_eq alsa_input.mic "$(cut -d'|' -f1 < "$MOCK_DIR/metadata.41")" \
++        "repeated on should restore the saved pin value"
++    assert_exists "$RUNTIME_DIR/rnnoise-toggle-original-source"
++}
++
++test_repeated_on_repairs_residual_pin() {
++    setup_case
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "first on should succeed"
++    printf 'wrong.source|Spa:String\n' > "$MOCK_DIR/metadata.41"
++
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "repeated on should repair a residual pin"
++    assert_eq alsa_input.mic "$(cut -d'|' -f1 < "$MOCK_DIR/metadata.41")" \
++        "repeated on should overwrite a stale pin value"
++}
++
++test_off_readback_mismatch_fails_and_keeps_state() {
++    setup_case
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "first on should succeed"
++
++    export MOCK_WRONG_DEFAULT=1
++    run_toggle -q off alsa_input.mic
++    assert_eq 3 "$TOGGLE_RC" "off must fail when restored source readback mismatches"
++    assert_exists "$RUNTIME_DIR/rnnoise-toggle-original-source" \
++        "off verification failure must preserve saved source"
++}
++
++test_off_readback_query_failure_fails_and_keeps_state() {
++    setup_case
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "first on should succeed"
++
++    export MOCK_FAIL_READBACK=1
++    run_toggle -q off alsa_input.mic
++    assert_eq 3 "$TOGGLE_RC" "off must fail when default source cannot be read back"
++    assert_exists "$RUNTIME_DIR/rnnoise-toggle-original-source" \
++        "off readback failure must preserve saved source"
++}
++
++test_off_unpin_failure_still_restores_default() {
++    setup_case
++    run_toggle -q on
++    assert_eq 0 "$TOGGLE_RC" "first on should succeed"
++
++    export MOCK_FAIL_UNPIN=1
++    run_toggle -q off alsa_input.mic
++    assert_eq 0 "$TOGGLE_RC" "off keeps the legacy warning-only unpin behavior"
++    assert_eq alsa_input.mic "$(< "$MOCK_DIR/default")" \
++        "off should still restore the requested default source"
++    assert_not_exists "$RUNTIME_DIR/rnnoise-toggle-original-source" \
++        "off should consume saved source after successful restore"
++    assert_exists "$MOCK_DIR/metadata.41" \
++        "failed unpin should leave the existing metadata entry for later recovery"
++}
++
++test_missing_runtime_dependencies_still_return_2() {
++    setup_case
++    PATH="/nonexistent"
++    export PATH
++    run_toggle -q on
++    PATH="$ORIGINAL_PATH"
++    export PATH
++    assert_eq 2 "$TOGGLE_RC" "missing runtime commands should keep exit code 2"
++    grep -Fq 'missing dependencies:' "$CASE_DIR/stderr" ||
++        fail "missing dependency diagnostic not found"
++}
++
++tests=(
++    test_help_without_dependencies
++    test_status_without_runtime_dir
++    test_normal_on_off
++    test_repeated_on_with_source_present
++    test_status_fails_when_source_is_missing
++    test_on_pin_failure_fails
++    test_on_pin_verification_failure_fails
++    test_on_default_verification_failure_fails
++    test_on_default_command_failure_fails
++    test_repeated_on_repairs_missing_pin
++    test_repeated_on_repairs_residual_pin
++    test_off_readback_mismatch_fails_and_keeps_state
++    test_off_readback_query_failure_fails_and_keeps_state
++    test_off_unpin_failure_still_restores_default
++    test_missing_runtime_dependencies_still_return_2
++)
++
++for test_name in "${tests[@]}"; do
++    "$test_name"
++done
++
++if [[ "$failures" -ne 0 ]]; then
++    printf '%d test(s) failed\n' "$failures" >&2
++    exit 1
++fi
++
++printf '%d tests passed\n' "${#tests[@]}"
+-- 
+2.50.1
+

@@ -1,0 +1,109 @@
+From 93aaa5dfc9a6cf76bbbf828a722387972517c201 Mon Sep 17 00:00:00 2001
+From: Chengyi Zhao <zhaochengyi@uniontech.com>
+Date: Fri, 27 Nov 2026 09:00:00 +0800
+Subject: [PATCH 1/4] rnnoise-toggle: make on/off idempotent and consume state
+
+Make the basic helper state machine repeatable and self-consistent:
+
+- make "on" a no-op when the default source is already the rnnoise
+  source, without overwriting the saved original source;
+- make "off" succeed when the helper is already disabled;
+- remove the saved source after a successful restore so a later "off"
+  cannot resurrect an outdated device name;
+- include pw-cli in dependency checks and use literal node-name
+  matching.
+
+This is the minimal functional patch in the rnnoise-toggle series.
+---
+ src/tools/rnnoise-toggle | 34 ++++++++++++++++++++++++++++++----
+ 1 file changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/src/tools/rnnoise-toggle b/src/tools/rnnoise-toggle
+index 2c28f17..c60539c 100755
+--- a/src/tools/rnnoise-toggle
++++ b/src/tools/rnnoise-toggle
+@@ -95,7 +95,7 @@ Options:
+ Exit codes:
+   0  success
+   1  usage error (bad/missing arguments)
+-  2  dependency missing (pactl or pw-metadata not in PATH)
++  2  dependency missing (pactl, pw-metadata or pw-cli not in PATH)
+   3  command failed (rnnoise source not available, or set-default failed)
+ EOF
+ }
+@@ -108,9 +108,13 @@ fi
+ if ! command -v pw-metadata >/dev/null 2>&1; then
+     missing_deps+=("pw-metadata")
+ fi
++if ! command -v pw-cli >/dev/null 2>&1; then
++    missing_deps+=("pw-cli")
++fi
+ if [[ ${#missing_deps[@]} -gt 0 ]]; then
+     err "error: missing dependencies: ${missing_deps[*]}"
+-    err "       (is pipewire-utils / pulseaudio-utils installed?)"
++    err "       pactl comes from pulseaudio-utils (or pipewire-pulse),"
++    err "       pw-metadata/pw-cli from pipewire-bin."
+     exit 2
+ fi
+ 
+@@ -119,7 +123,7 @@ validate_runtime_dir
+ 
+ # --- helpers ----------------------------------------------------------------
+ check_rnnoise_source() {
+-    if ! pactl list sources short 2>/dev/null | grep -qw "$RNNOISE_SOURCE"; then
++    if ! pactl list sources short 2>/dev/null | grep -Fqw "$RNNOISE_SOURCE"; then
+         err "error: rnnoise source '$RNNOISE_SOURCE' not found."
+         err "       Is the filter-chain configuration loaded?"
+         exit 3
+@@ -133,7 +137,7 @@ get_node_serial() {
+     pw-cli ls Node 2>/dev/null \
+         | awk -v n="$name" '
+             $0 ~ /^\s*id [0-9]+/ { id=$2; sub(/,/, "", id) }
+-            $0 ~ "node.name = \"" n "\"" { print id; exit }
++            index($0, "node.name = \"" n "\"") { print id; exit }
+         '
+ }
+ 
+@@ -262,6 +266,15 @@ fi
+ 
+ # --- commands ---------------------------------------------------------------
+ do_on() {
++    local current
++    current="$(pactl get-default-source 2>/dev/null)" || true
++    if [[ "$current" = "$RNNOISE_SOURCE" ]]; then
++        # Already enabled: keep the saved original source untouched, stay idempotent.
++        info "rnnoise already ON (default source: $RNNOISE_SOURCE)"
++        audit_log "on" "noop" "already_on"
++        return 0
++    fi
++
+     check_rnnoise_source
+ 
+     # Save current default source BEFORE switching.
+@@ -299,6 +312,16 @@ do_off() {
+             exit 1
+         fi
+         if [[ -z "$target" ]]; then
++            local current
++            current="$(pactl get-default-source 2>/dev/null)" || true
++            if [[ -n "$current" && "$current" != "$RNNOISE_SOURCE" ]]; then
++                # Already disabled: nothing to restore, keep "off" idempotent.
++                info "rnnoise already OFF (default source: $current)"
++                audit_log "off" "noop" "already_off"
++                # Still converge the graph state: unpin is idempotent.
++                unpin_input_source
++                return 0
++            fi
+             err "error: no original source saved and no source specified."
+             err ""
+             err "Available sources (use with: rnnoise-toggle off <name>):"
+@@ -322,6 +345,9 @@ do_off() {
+         audit_log "off" "failure" "set_default_failed target=$target"
+         exit 3
+     fi
++    # Drop the saved source: it has been restored, and a stale entry would
++    # make a later plain "off" resurrect an outdated device name.
++    rm -f "$STATE_FILE"
+     info "rnnoise OFF (restored source: $target)"
+     audit_log "off" "success" "source=$target"
+ }
