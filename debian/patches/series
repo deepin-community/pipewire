@@ -255,3 +255,4 @@ fix-pulse-server-fd-leak-on-connect-error.patch
 fix-filter-graph-remove-pipe-filter.patch
 fix-pulse-add-missing-create-tag-check-update-stream-sample-rate.patch
 fix-client-node-avoid-overflows-in-buffer-size-checks.patch
+CVE-2026-133004.patch
