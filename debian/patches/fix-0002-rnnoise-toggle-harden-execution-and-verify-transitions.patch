@@ -1,0 +1,504 @@
+From b796aa431cd1f5881a95136fe30a958190a06ac2 Mon Sep 17 00:00:00 2001
+From: Chengyi Zhao <zhaochengyi@uniontech.com>
+Date: Fri, 27 Nov 2026 09:10:00 +0800
+Subject: [PATCH 2/4] rnnoise-toggle: harden execution and verify transitions
+
+Harden the runtime behavior while preserving the existing command-line
+and state-file compatibility:
+
+- avoid requiring PipeWire write dependencies for --help and status;
+- serialize on/off state transitions with flock;
+- validate XDG_RUNTIME_DIR and state-file ownership, permissions and
+  symlink safety;
+- create state files atomically with mktemp;
+- verify target.object and default-source transitions by reading them
+  back;
+- make a first "on" return success only after the source exists, the
+  pin is verified and the default source is confirmed;
+- make status refuse to report "on" when the rnnoise source is absent.
+
+The legacy no-argument off behavior and single-line state-file format
+are retained.
+---
+ src/tools/rnnoise-toggle | 325 ++++++++++++++++++++++++++++-----------
+ 1 file changed, 232 insertions(+), 93 deletions(-)
+
+diff --git a/src/tools/rnnoise-toggle b/src/tools/rnnoise-toggle
+index c60539c..f805a49 100755
+--- a/src/tools/rnnoise-toggle
++++ b/src/tools/rnnoise-toggle
+@@ -17,10 +17,12 @@
+ # An explicit argument, if given, always takes precedence.
+ #
+ set -euo pipefail
++umask 077
+ 
+ readonly RNNOISE_SOURCE="effect_output.rnnoise"
+ readonly RNNOISE_INPUT="effect_input.rnnoise"
+ readonly STATE_FILE="${XDG_RUNTIME_DIR:-/run/user/${UID:-$(id -u)}}/rnnoise-toggle-original-source"
++readonly STATE_LOCK="${STATE_FILE}.lock"
+ 
+ quiet=0
+ 
+@@ -56,70 +58,117 @@ validate_source_name() {
+     return 0
+ }
+ 
+-# Validate the runtime directory: must exist, be a directory, and be owned
+-# by the current user (prevents XDG_RUNTIME_DIR manipulation attacks).
++# Validate the runtime directory: absolute, not a symlink, owned by the
++# current user, and not accessible by group or others.
+ validate_runtime_dir() {
+-    local dir
++    local dir owner mode mode_bits
+     dir="$(dirname "$STATE_FILE")"
+-    if [[ ! -d "$dir" ]]; then
+-        err "error: runtime directory '$dir' does not exist"
+-        exit 1
++
++    if [[ "$dir" != /* ]]; then
++        err "error: runtime directory '$dir' is not absolute"
++        return 1
++    fi
++    if [[ -L "$dir" || ! -d "$dir" ]]; then
++        err "error: runtime directory '$dir' is not a safe directory"
++        return 1
+     fi
+-    local owner
+     owner="$(stat -c '%u' "$dir" 2>/dev/null)" || {
+         err "error: cannot stat runtime directory '$dir'"
+-        exit 1
++        return 1
+     }
+     if [[ "$owner" != "$(id -u)" ]]; then
+         err "error: runtime directory '$dir' not owned by current user"
+-        exit 1
++        return 1
++    fi
++    mode="$(stat -c '%a' "$dir" 2>/dev/null)" || {
++        err "error: cannot read runtime directory permissions"
++        return 1
++    }
++    mode_bits=$((8#$mode))
++    if (( mode_bits & 077 )); then
++        err "error: runtime directory '$dir' is accessible by group or others"
++        return 1
+     fi
++    return 0
+ }
+ 
+ show_usage() {
+-    cat <<'EOF'
+-Usage: rnnoise-toggle [-q|--quiet] <command> [args]
+-       rnnoise-toggle -h|--help
+-
+-Commands:
+-  on               Enable noise suppression (save original source, pin it as
+-                    effect_input's target, set default to effect_output.rnnoise)
+-   off [<source>]   Disable; restore <source>, or the saved original source
+-                    if <source> is omitted; unpin effect_input's target
+-   status           Print current state to stdout ("on" or "off")
+-
+-Options:
+-  -q, --quiet      Suppress informational messages (errors still printed)
+-  -h, --help       Show this help
+-
+-Exit codes:
+-  0  success
+-  1  usage error (bad/missing arguments)
+-  2  dependency missing (pactl, pw-metadata or pw-cli not in PATH)
+-  3  command failed (rnnoise source not available, or set-default failed)
+-EOF
++    printf '%s\n' \
++        'Usage: rnnoise-toggle [-q|--quiet] <command> [args]' \
++        '       rnnoise-toggle -h|--help' \
++        '' \
++        'Commands:' \
++        '  on               Enable noise suppression (save original source, pin it as' \
++        "                    effect_input's target, set default to effect_output.rnnoise)" \
++        '   off [<source>]   Disable; restore <source>, or the saved original source' \
++        "                    if <source> is omitted; unpin effect_input's target" \
++        '   status           Print current state to stdout ("on" or "off")' \
++        '' \
++        'Options:' \
++        '  -q, --quiet      Suppress informational messages (errors still printed)' \
++        '  -h, --help       Show this help' \
++        '' \
++        'Exit codes:' \
++        '  0  success' \
++        '  1  usage error (bad/missing arguments)' \
++        '  2  dependency missing (required PipeWire/Pulse tools not in PATH)' \
++        '  3  command failed (rnnoise source unavailable or PipeWire operation failed)'
+ }
+ 
+-# --- dependency check -------------------------------------------------------
+-missing_deps=()
+-if ! command -v pactl >/dev/null 2>&1; then
+-    missing_deps+=("pactl")
+-fi
+-if ! command -v pw-metadata >/dev/null 2>&1; then
+-    missing_deps+=("pw-metadata")
+-fi
+-if ! command -v pw-cli >/dev/null 2>&1; then
+-    missing_deps+=("pw-cli")
+-fi
+-if [[ ${#missing_deps[@]} -gt 0 ]]; then
+-    err "error: missing dependencies: ${missing_deps[*]}"
+-    err "       pactl comes from pulseaudio-utils (or pipewire-pulse),"
+-    err "       pw-metadata/pw-cli from pipewire-bin."
+-    exit 2
+-fi
++# --- preflight and state lock ----------------------------------------------
++require_commands() {
++    local command_name
++    local -a missing=()
++    for command_name in "$@"; do
++        if ! command -v "$command_name" >/dev/null 2>&1; then
++            missing+=("$command_name")
++        fi
++    done
++    if [[ ${#missing[@]} -gt 0 ]]; then
++        err "error: missing dependencies: ${missing[*]}"
++        err "       pactl comes from pulseaudio-utils (or pipewire-pulse),"
++        err "       pw-metadata/pw-cli from pipewire-bin."
++        return 2
++    fi
++    return 0
++}
+ 
+-# Validate runtime directory before any file operations
+-validate_runtime_dir
++validate_state_file_metadata() {
++    local owner mode mode_bits
++    [[ -e "$STATE_FILE" || -L "$STATE_FILE" ]] || return 0
++    if [[ -L "$STATE_FILE" || ! -f "$STATE_FILE" ]]; then
++        err "error: state file '$STATE_FILE' is not a regular file"
++        return 1
++    fi
++    owner="$(stat -c '%u' "$STATE_FILE" 2>/dev/null)" || return 1
++    if [[ "$owner" != "$(id -u)" ]]; then
++        err "error: state file is not owned by the current user"
++        return 1
++    fi
++    mode="$(stat -c '%a' "$STATE_FILE" 2>/dev/null)" || return 1
++    mode_bits=$((8#$mode))
++    if (( mode_bits & 077 )); then
++        err "error: state file permissions are too broad"
++        return 1
++    fi
++    return 0
++}
++
++acquire_state_lock() {
++    if [[ -L "$STATE_LOCK" ]]; then
++        err "error: lock file '$STATE_LOCK' is a symlink, refusing to use it"
++        return 1
++    fi
++    if ! exec 9>"$STATE_LOCK"; then
++        err "error: cannot open state lock '$STATE_LOCK'"
++        return 1
++    fi
++    if ! chmod 600 "$STATE_LOCK" || ! flock -x 9; then
++        err "error: cannot acquire state lock '$STATE_LOCK'"
++        return 1
++    fi
++    return 0
++}
+ 
+ # --- helpers ----------------------------------------------------------------
+ check_rnnoise_source() {
+@@ -130,6 +179,38 @@ check_rnnoise_source() {
+     fi
+ }
+ 
++get_default_source() {
++    pactl get-default-source 2>/dev/null
++}
++
++set_default_source() {
++    local source="$1" current
++    if ! pactl set-default-source "$source" >/dev/null 2>&1; then
++        return 1
++    fi
++    if ! current="$(get_default_source)"; then
++        err "warning: set-default-source succeeded but cannot verify current source"
++        return 0
++    fi
++    if [[ "$current" != "$source" ]]; then
++        err "warning: set-default-source succeeded but current source is '$current'"
++    fi
++    return 0
++}
++
++verify_default_source() {
++    local expected="$1" current
++    if ! current="$(get_default_source)"; then
++        err "error: cannot verify default source"
++        return 1
++    fi
++    if [[ "$current" != "$expected" ]]; then
++        err "error: default source verification failed (expected '$expected', got '$current')"
++        return 1
++    fi
++    return 0
++}
++
+ # Get the PipeWire object.serial for a node by its node.name.
+ # Prints the serial number on stdout, or nothing if not found.
+ get_node_serial() {
+@@ -141,20 +222,54 @@ get_node_serial() {
+         '
+ }
+ 
++# Read target.object for a node into metadata_found/metadata_value/metadata_type.
++metadata_get() {
++    local id="$1" output line re
++    metadata_found=0
++    metadata_value=""
++    metadata_type=""
++
++    output="$(pw-metadata -n default "$id" target.object 2>/dev/null)" || return 1
++    re="^update: id:[0-9]+ key:'target\\.object' value:'([^']*)' type:'([^']*)'$"
++    while IFS= read -r line; do
++        if [[ "$line" =~ $re ]]; then
++            metadata_found=1
++            metadata_value="${BASH_REMATCH[1]}"
++            metadata_type="${BASH_REMATCH[2]}"
++        fi
++    done <<< "$output"
++    return 0
++}
++
++metadata_set() {
++    local id="$1" value="$2" type="${3:-}"
++    if [[ -n "$type" ]]; then
++        pw-metadata -n default "$id" target.object "$value" "$type" >/dev/null 2>&1 || return 1
++    else
++        pw-metadata -n default "$id" target.object "$value" >/dev/null 2>&1 || return 1
++    fi
++    metadata_get "$id" || return 1
++    [[ "$metadata_found" -eq 1 && "$metadata_value" == "$value" ]]
++}
++
++metadata_clear() {
++    local id="$1"
++    pw-metadata -n default -d "$id" target.object >/dev/null 2>&1 || return 1
++    metadata_get "$id" || return 1
++    [[ "$metadata_found" -eq 0 ]]
++}
++
+ # Pin effect_input.rnnoise to a specific source via pw-metadata target.object.
+-# This prevents WirePlumber from re-routing to a different source when the
+-# default source changes (e.g. falling back to a headset instead of the mic).
+ pin_input_source() {
+-    local target_source="$1"
+-    local serial
++    local target_source="$1" serial
+     serial="$(get_node_serial "$RNNOISE_INPUT")" || true
+     if [[ -z "$serial" ]]; then
+-        err "warning: could not find '$RNNOISE_INPUT' in PipeWire; skipping target pin"
+-        return 0
++        err "error: could not find '$RNNOISE_INPUT' in PipeWire"
++        return 1
+     fi
+-    if ! pw-metadata -n default "$serial" target.object "$target_source" >/dev/null 2>&1; then
+-        err "warning: failed to pin target.object on '$RNNOISE_INPUT'"
+-        return 0
++    if ! metadata_set "$serial" "$target_source"; then
++        err "error: failed to pin or verify target.object on '$RNNOISE_INPUT'"
++        return 1
+     fi
+     info "pinned effect_input to: $target_source"
+ }
+@@ -166,18 +281,25 @@ unpin_input_source() {
+     if [[ -z "$serial" ]]; then
+         return 0
+     fi
+-    pw-metadata -n default -d "$serial" target.object >/dev/null 2>&1 || true
++    if ! metadata_clear "$serial"; then
++        err "warning: failed to unpin or verify target.object removal on '$RNNOISE_INPUT'"
++    fi
++    return 0
+ }
+ 
+ # Save the current default source to the state file.
+ # Returns 0 on success, 1 on failure (does not exit).
+ save_original_source() {
+-    local current
+-    current="$(pactl get-default-source 2>/dev/null)" || true
++    local current="${1:-}" tmp
++    if [[ -z "$current" ]]; then
++        current="$(get_default_source)" || return 1
++    fi
+     # If no default source exists, there is nothing to save (this is rare).
+     [[ -z "$current" ]] && return 0
+     validate_source_name "$current" || return 1
+ 
++    validate_state_file_metadata || return 1
++
+     # Security: refuse to write through a symlink (prevents symlink attack)
+     if [[ -L "$STATE_FILE" ]]; then
+         err "error: state file '$STATE_FILE' is a symlink, refusing to write"
+@@ -185,15 +307,21 @@ save_original_source() {
+         return 1
+     fi
+ 
+-    # Security: atomic write via temp file + rename (prevents partial write)
+-    local tmp="${STATE_FILE}.$$"
++    # Security: use an unpredictable temp file, then atomically replace state.
++    tmp="$(mktemp "${STATE_FILE}.XXXXXX")" || {
++        err "error: failed to create state file"
++        return 1
++    }
+     printf '%s\n' "$current" > "$tmp" || {
+         err "error: failed to write state file"
+         rm -f "$tmp"
+         return 1
+     }
+-    chmod 600 "$tmp"
+-    mv -f "$tmp" "$STATE_FILE"
++    if ! chmod 600 "$tmp" || ! mv -f "$tmp" "$STATE_FILE"; then
++        err "error: failed to commit state file"
++        rm -f "$tmp"
++        return 1
++    fi
+     return 0
+ }
+ 
+@@ -203,12 +331,8 @@ save_original_source() {
+ #   0 (empty) if file does not exist (no saved source).
+ #   1 and prints an error if file exists but content is invalid or symlink.
+ read_original_source() {
+-    [[ -f "$STATE_FILE" ]] || return 0
+-    # Security: refuse to read through a symlink
+-    if [[ -L "$STATE_FILE" ]]; then
+-        err "error: state file '$STATE_FILE' is a symlink, refusing to read"
+-        return 1
+-    fi
++    validate_state_file_metadata || return 1
++    [[ -e "$STATE_FILE" ]] || return 0
+     local content
+     content="$(cat "$STATE_FILE" 2>/dev/null)" || return 0
+     # Security: validate content before use
+@@ -266,59 +390,72 @@ fi
+ 
+ # --- commands ---------------------------------------------------------------
+ do_on() {
+-    local current
+-    current="$(pactl get-default-source 2>/dev/null)" || true
++    local current original_source
++
++    require_commands pactl pw-cli pw-metadata flock mktemp stat chmod mv dirname id || exit $?
++    validate_runtime_dir || exit 1
++    acquire_state_lock || exit 1
++
++    current="$(get_default_source)" || true
++    check_rnnoise_source
+     if [[ "$current" = "$RNNOISE_SOURCE" ]]; then
+-        # Already enabled: keep the saved original source untouched, stay idempotent.
+         info "rnnoise already ON (default source: $RNNOISE_SOURCE)"
+         audit_log "on" "noop" "already_on"
+         return 0
+     fi
+ 
+-    check_rnnoise_source
+-
+-    # Save current default source BEFORE switching.
+-    local original_source
+-    original_source="$(pactl get-default-source 2>/dev/null)" || true
++    original_source="$(get_default_source)" || true
+ 
+-    if ! save_original_source; then
++    if ! save_original_source "$original_source"; then
+         audit_log "on" "failure" "save_source_failed"
+         exit 1
+     fi
+ 
+-    # Pin effect_input.rnnoise to the original source so WirePlumber won't
+-    # re-route it to a different mic when we change the default.
+     if [[ -n "$original_source" ]]; then
+-        validate_source_name "$original_source" 2>/dev/null && \
+-            pin_input_source "$original_source"
++        if ! validate_source_name "$original_source" 2>/dev/null ||
++                ! pin_input_source "$original_source"; then
++            rm -f "$STATE_FILE"
++            audit_log "on" "failure" "pin_failed"
++            exit 3
++        fi
+     fi
+ 
+-    if ! pactl set-default-source "$RNNOISE_SOURCE"; then
++    if ! set_default_source "$RNNOISE_SOURCE"; then
+         err "error: failed to set default source to '$RNNOISE_SOURCE'"
++        unpin_input_source
++        rm -f "$STATE_FILE"
+         audit_log "on" "failure" "set_default_failed"
+         exit 3
+     fi
++    if ! verify_default_source "$RNNOISE_SOURCE"; then
++        unpin_input_source
++        rm -f "$STATE_FILE"
++        audit_log "on" "failure" "set_default_verify_failed"
++        exit 3
++    fi
+     info "rnnoise ON (default source: $RNNOISE_SOURCE)"
+     audit_log "on" "success" "source=$RNNOISE_SOURCE input_target=${original_source:-auto}"
+ }
+ 
+ do_off() {
+-    local target="$src"
++    local current target
++
++    require_commands pactl pw-cli pw-metadata flock mktemp stat chmod mv dirname id || exit $?
++    validate_runtime_dir || exit 1
++    acquire_state_lock || exit 1
++
++    target="$src"
+     if [[ -z "$target" ]]; then
+-        # Try to read saved source; if read fails (invalid content), exit.
+         if ! target="$(read_original_source)"; then
+             err "Failed to read saved source. Available sources:"
+             list_available_sources
+             exit 1
+         fi
+         if [[ -z "$target" ]]; then
+-            local current
+-            current="$(pactl get-default-source 2>/dev/null)" || true
++            current="$(get_default_source)" || true
+             if [[ -n "$current" && "$current" != "$RNNOISE_SOURCE" ]]; then
+-                # Already disabled: nothing to restore, keep "off" idempotent.
+                 info "rnnoise already OFF (default source: $current)"
+                 audit_log "off" "noop" "already_off"
+-                # Still converge the graph state: unpin is idempotent.
+                 unpin_input_source
+                 return 0
+             fi
+@@ -337,10 +474,9 @@ do_off() {
+         exit 1
+     fi
+ 
+-    # Unpin effect_input.rnnoise so WirePlumber can auto-route again.
+     unpin_input_source
+ 
+-    if ! pactl set-default-source "$target"; then
++    if ! set_default_source "$target"; then
+         err "error: failed to set default source to '$target'"
+         audit_log "off" "failure" "set_default_failed target=$target"
+         exit 3
+@@ -354,6 +490,8 @@ do_off() {
+ 
+ do_status() {
+     local current
++
++    require_commands pactl || exit $?
+     current="$(pactl get-default-source 2>/dev/null)" || current=""
+     if [[ -z "$current" ]]; then
+         # pactl failed — do not print "off" (which would be misleading)
+@@ -361,6 +499,7 @@ do_status() {
+         exit 3
+     fi
+     if [[ "$current" = "$RNNOISE_SOURCE" ]]; then
++        check_rnnoise_source
+         printf 'on\n'
+     else
+         printf 'off\n'
