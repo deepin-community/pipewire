@@ -259,3 +259,4 @@ fix-0001-rnnoise-toggle-make-on-off-idempotent-and-consume-state.patch
 fix-0002-rnnoise-toggle-harden-execution-and-verify-transitions.patch
 fix-0003-rnnoise-toggle-make-off-verification-strict-and-repair-repeated-on.patch
 fix-0004-rnnoise-toggle-add-contract-tests.patch
+Fix-Loongson-2K3000-HDMI-audio-skip-formats-before-S16.patch
