@@ -1,3 +1,10 @@
+pipewire (1.6.4-1deepin39) unstable; urgency=medium
+
+  * Fix: Loongson 2K3000 HDMI audio skip formats before S16 (PMS: BUG-
+    383155)
+
+ -- tunaichao <tunaichao@uniontech.com>  Mon, 14 Dec 2026 15:02:12 +0800
+
 pipewire (1.6.4-1deepin38) unstable; urgency=medium
 
   * Harden toggle state machine for rnnoise-toggle and add tests.

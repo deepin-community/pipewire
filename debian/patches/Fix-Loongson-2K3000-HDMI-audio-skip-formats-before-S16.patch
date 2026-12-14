@@ -1,0 +1,64 @@
+Index: pipewire/spa/plugins/alsa/90-pipewire-alsa.rules
+===================================================================
+--- pipewire.orig/spa/plugins/alsa/90-pipewire-alsa.rules
++++ pipewire/spa/plugins/alsa/90-pipewire-alsa.rules
+@@ -220,6 +220,11 @@ ATTRS{vendor}=="0x1102", ATTRS{device}==
+ # CA0108/CA10300
+ ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0008", ENV{ACP_PROFILE_SET}="audigy.conf"
+ 
++# Loongson 2K3000 HDMI Audio Controller
++# The driver reports S32_LE as supported but produces no sound with it;
++# only S16_LE works. Skip formats before S16 to force S16_LE selection.
++ATTRS{vendor}=="0x0014", ATTRS{device}=="0x7a37", ENV{ACP_SKIP_FORMATS_BEFORE_S16}="true"
++
+ GOTO="pipewire_end"
+ 
+ LABEL="pipewire_firewire_quirk"
+Index: pipewire/spa/plugins/alsa/alsa-acp-device.c
+===================================================================
+--- pipewire.orig/spa/plugins/alsa/alsa-acp-device.c
++++ pipewire/spa/plugins/alsa/alsa-acp-device.c
+@@ -178,7 +178,7 @@ static int emit_node(struct impl *this,
+ 	char codecs[512];
+ 	struct spa_device_object_info info;
+ 	struct acp_card *card = this->card;
+-	const char *stream, *card_id, *bus;
++	const char *stream, *card_id, *bus, *str;
+ 	struct spa_strbuf b;
+ 
+ 	info = SPA_DEVICE_OBJECT_INFO_INIT();
+@@ -194,7 +194,7 @@ static int emit_node(struct impl *this,
+ 
+ 	info.change_mask = SPA_DEVICE_OBJECT_CHANGE_MASK_PROPS;
+ 
+-	items = alloca((dev->props.n_items + 12) * sizeof(*items));
++	items = alloca((dev->props.n_items + 13) * sizeof(*items));
+ 	n_items = 0;
+ 
+ 	snprintf(card_index, sizeof(card_index), "%d", card->index);
+@@ -238,6 +238,11 @@ static int emit_node(struct impl *this,
+ 	acp_dict_for_each(it, &dev->props)
+ 		items[n_items++] = SPA_DICT_ITEM_INIT(it->key, it->value);
+ 
++	/* Propagate card-level format skip property to PCM device */
++	str = acp_dict_lookup(&card->props, "api.alsa.skip-formats-before-s16");
++	if (str && *str)
++		items[n_items++] = SPA_DICT_ITEM_INIT("api.alsa.skip-formats-before-s16", str);
++
+ 	info.props = &SPA_DICT_INIT(items, n_items);
+ 
+ 	spa_device_emit_object_info(&this->hooks, dev->index, &info);
+Index: pipewire/spa/plugins/alsa/alsa-udev.c
+===================================================================
+--- pipewire.orig/spa/plugins/alsa/alsa-udev.c
++++ pipewire/spa/plugins/alsa/alsa-udev.c
+@@ -541,6 +541,9 @@ static int emit_added_object_info(struct
+ 		if ((str = udev_device_get_property_value(udev_device, "ACP_IGNORE_DB")) && *str)
+ 			items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_API_ALSA_IGNORE_DB, str);
+ 
++		if ((str = udev_device_get_property_value(udev_device, "ACP_SKIP_FORMATS_BEFORE_S16")) && *str)
++			items[n_items++] = SPA_DICT_ITEM_INIT("api.alsa.skip-formats-before-s16", str);
++
+ 		if ((str = udev_device_get_property_value(udev_device, "SOUND_CLASS")) && *str)
+ 			items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_DEVICE_CLASS, str);
+ 
