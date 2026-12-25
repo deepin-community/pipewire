@@ -261,3 +261,4 @@ fix-0003-rnnoise-toggle-make-off-verification-strict-and-repair-repeated-on.patc
 fix-0004-rnnoise-toggle-add-contract-tests.patch
 fix-pulse-server-use-right-client-fd.patch
 fix-0005-rnnoise-toggle-use-posix-awk-whitespace-regex.patch
+fix-send-suspend-before-clearing-callbacks-in-impl-node-destroy.patch

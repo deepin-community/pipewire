@@ -1,0 +1,19 @@
+Index: pipewire/src/pipewire/impl-node.c
+===================================================================
+--- pipewire.orig/src/pipewire/impl-node.c
++++ pipewire/src/pipewire/impl-node.c
+@@ -2476,6 +2476,14 @@ void pw_impl_node_destroy(struct pw_impl
+ 	}
+ 
+ 	if (node->node) {
++		/* Send Suspend before clearing callbacks so that the underlying
++		 * implementation (e.g. audioadapter with null-audio-sink) stops
++		 * its timer and clears the ready flag.  Without this, a concurrent
++		 * timer callback (follower_ready) may dereference the NULL
++		 * callbacks pointer after spa_node_set_callbacks(NULL, NULL),
++		 * causing SIGSEGV. */
++		spa_node_send_command(node->node,
++				&SPA_NODE_COMMAND_INIT(SPA_NODE_COMMAND_Suspend));
+ 		spa_hook_remove(&node->listener);
+ 		spa_node_set_callbacks(node->node, NULL, NULL);
+ 	}

@@ -1,3 +1,10 @@
+pipewire (1.6.4-1deepin41) unstable; urgency=medium
+
+  * Send Suspend command in pw_impl_node_destroy before clearing callbacks
+    to stop null-audio-sink timer as a crash-prevention fallback (PMS 387881).
+
+ -- Naichao Tu <tunaichao@uniontech.com>  Thu, 25 Dec 2026 17:55:00 +0800
+
 pipewire (1.6.4-1deepin40) unstable; urgency=medium
 
   * Use POSIX awk whitespace regex in rnnoise-toggle.
